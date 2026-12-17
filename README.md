@@ -15,7 +15,8 @@ Generate and edit images, and generate short **videos** (Veo, with `--video`), w
 - A skill that tells the agent how to brief, run, review and iterate.
 - **Quota alerts.** The script tells the agent when you cross 50%, 25%, 10% and 5% of your daily credits, and stops cleanly when the limit is over instead of hanging for minutes.
 - **Video too.** Add `--video` and the same Gemini session returns a short `.mp4` plus a thumbnail. Without the flag the script always asks for an image.
-- Model choice per image (`gemini-carbon` by default) and what we learned about each one (below).
+- Model choice per image. The default is the best model your account lists that day, because Google renames them often; `--quota` shows the list.
+- **Sign-in that renews itself.** `--login` opens Chrome once with a profile of its own; after that the script refreshes an expired session without a window.
 
 ## Install
 
@@ -48,6 +49,8 @@ Use `.claude/skills/` inside a project instead if you want it for that project o
 There is no API key here. The script acts as your browser, so it needs the cookies that prove you are logged in to Google.
 
 > **Changed in November 2026.** Since Gemini web build 20261119, the two cookies below are no longer enough on their own: Google sends them to the sign-in page (see [gemini-webapi issue #381](https://github.com/HanaokaYuzu/Gemini-API/issues/381)). The full set of Google cookies of a signed-in profile is needed. The simplest way is **Firefox**: log in to [gemini.google.com](https://gemini.google.com) in Firefox and run the script with `--browser firefox` (no file needed, and no admin rights on Windows). A full [Cookie-Editor](https://cookie-editor.com) JSON export saved as `cookies.json` is also accepted if it contains `SID`, `HSID` and `APISID` (Brave exports were tested and miss them; Edge/Chrome are untested). The manual steps below are kept for reference.
+
+> **Easiest route: `--login`.** Run `pip install playwright` once, then `python skills/nano-banana-pro/scripts/nanobanana.py --login`. It opens the real Google Chrome with a profile of its own (`~/.nano-banana-pro/chrome-profile`); you sign in to Google and the script saves the full cookie set by itself, each cookie on its real domain, without printing any value. When that session expires later, Google does not return an error: it serves a guest session that only has `gemini-auto`. The script detects this and refreshes the cookies from the same profile, with no window, before giving up with exit code 2.
 
 1. Open [gemini.google.com](https://gemini.google.com) while logged in.
 2. Open the browser developer tools (`F12`).
@@ -119,7 +122,8 @@ The two cookies work like a password: whoever has them can act as you on your Go
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| exit code `2`, "Authentication failed" | expired or wrong cookies | copy fresh values (steps above) |
+| exit code `2`, "Authentication failed" | expired or wrong cookies, and the automatic refresh did not work | run `--login` and sign in again |
+| exit code `1`, "Unknown model" | Google renamed or removed that model | pick one from the list it prints, or drop `--model` |
 | exit code `3` | missing dependency | `pip install gemini-webapi browser-cookie3` |
 | exit code `4`, `LIMIT_REACHED` | daily credits are over | wait for the reset time it prints; check with `--quota` |
 | exit code `5` / hangs for minutes | limit over, or Google is slow | run `--quota`; retry later |
@@ -136,7 +140,7 @@ python skills/nano-banana-pro/scripts/nanobanana.py "a ceramic cat lying on a ci
 
 # a JSON spec with references and an explicit model
 python skills/nano-banana-pro/scripts/nanobanana.py --prompt-file examples/prompts/g1_extreme_close.json \
-  -o out/g1.png --aspect 4:5 --model gemini-carbon --ref pose.png --ref character.png
+  -o out/g1.png --aspect 4:5 --model gemini-neon --ref pose.png --ref character.png
 
 # how many credits are left (generates nothing)
 python skills/nano-banana-pro/scripts/nanobanana.py --quota
@@ -147,16 +151,17 @@ python skills/nano-banana-pro/scripts/nanobanana.py --quota
 | `--prompt-file` | read the prompt from a file (use it for JSON and long prompts) |
 | `--aspect 4:5` | aspect ratio; resolution depends on it, not on the model |
 | `--ref a.png --ref b.png` | reference or edit images, repeatable |
-| `--model` | `gemini-carbon` (default), `gemini-pro`, `gemini-flash`, `gemini-flash-lite` |
+| `--model` | a model name or alias from the `MODELS` line of `--quota`, e.g. `gemini-neon`; default: the best one your account lists |
 | `--timeout 300` | seconds to wait for the image (videos default to 600) |
 | `--video` | generate a short video (Veo) instead of an image; saves `.mp4` + `.jpg` thumbnail, use `-o out.mp4` |
 | `--retries 2` | video only: extra attempts when Google returns no video ("high traffic" or a generic error) |
-| `--quota` | print the remaining credits and exit |
+| `--quota` | print the available models and the remaining credits, then exit |
+| `--login` | open Chrome (own profile) to sign in and save the cookies; add `--headless` to refresh them with no window |
 
 ### Output lines
 
 ```text
-MODEL gemini-carbon
+MODEL gemini-neon
 SAVED /path/out/g1.png
 THUMB /path/out/g1.jpg      (only with --video)
 QUOTA 48% left (1161/2400 credits), resets at 16:38  (crossed the 50% mark)
@@ -165,6 +170,8 @@ QUOTA 48% left (1161/2400 credits), resets at 16:38  (crossed the 50% mark)
 `QUOTA` only shows when you cross 50%, 25%, 10% or 5% left (once per mark, re-armed after each reset). If the daily limit is over you get `LIMIT_REACHED ...` and exit code 4. Exit codes: `0` ok, `1` no image or refused, `2` authentication, `3` missing dependency, `4` limit reached, `5` timeout.
 
 ## Carbon vs Flash Lite: what we found
+
+> **December 2026:** Google removed both models from the account these tests ran on (it now lists `gemini-neon` and `gemini-4-hydrogen`). The comparison is kept as a record; it does not describe the current models.
 
 We ran the same prompts and references on `gemini-carbon` and `gemini-flash-lite`, on about ten scenes (fisheye street portrait, studio pose, aquarium close-up, product on a cactus, carousel, glazed ceramic, vending machine, pool, skate road, flower field), plus a long character session. This is informal, not a benchmark, but the pattern was consistent.
 

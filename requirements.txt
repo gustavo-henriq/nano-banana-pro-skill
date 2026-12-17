@@ -1,2 +1,3 @@
 gemini-webapi>=2.1.1
 browser-cookie3>=0.19.1
+playwright>=1.40  # only for --login (uses your installed Google Chrome)

@@ -6,9 +6,11 @@ unofficial `gemini-webapi` library. It is NOT the official API.
 
 Usage:
   python nanobanana.py "<prompt>" -o out.png [--aspect 3:4] [--ref a.png --ref b.png] [-n 1]
-  python nanobanana.py --prompt-file spec.json -o out.png --aspect 4:5 --model gemini-carbon
+  python nanobanana.py --prompt-file spec.json -o out.png --aspect 4:5 --model gemini-neon
   python nanobanana.py "<prompt>" -o out.mp4 --video [--aspect 16:9] [--ref first_frame.png]
-  python nanobanana.py --quota            # show the remaining daily credits and exit
+  python nanobanana.py --quota            # show the models and remaining credits, then exit
+  python nanobanana.py --login            # sign in once in a Chrome window; saves the cookies
+  python nanobanana.py --login --headless # refresh the cookies from that profile, no window
 
 Credentials, in this order:
   1. env vars GEMINI_1PSID and GEMINI_1PSIDTS
@@ -16,9 +18,13 @@ Credentials, in this order:
      (also accepted: .cookies.json next to the skill folder)
      format: {"__Secure-1PSID": "...", "__Secure-1PSIDTS": "..."}
   3. --browser chrome|edge|firefox|brave  (reads cookies through browser-cookie3)
+  --login writes (2) from a dedicated Chrome profile in ~/.nano-banana-pro/chrome-profile.
+  When the saved session has expired (Google treats it as a guest), the script refreshes
+  the cookies once from that profile, headless, before giving up with exit code 2.
 
 Output (stdout), one item per line:
   MODEL <name>              the model that was used
+  MODELS <a, b, c>          only with --quota: the models the account lists today
   SAVED <path>              one line per saved image (or .mp4 with --video)
   THUMB <path>              video thumbnail (.jpg), only with --video
   RETRY n/m                 (stderr) video retry after Google returned no video
@@ -55,9 +61,11 @@ os.environ.setdefault("GEMINI_COOKIE_PATH", str(HOME_DIR / "cache"))
 
 # Announce once per reset window when the remaining share drops to each of these (percent).
 THRESHOLDS = (50, 25, 10, 5)
-DEFAULT_MODEL = "gemini-carbon"
-# Video: on retry the script alternates to this model (the one that returned a video in testing).
-FALLBACK_VIDEO_MODEL = "gemini-flash-lite"
+# Google renames the web models often (gemini-carbon left this account in December 2026), so the
+# default is the first of these names that the account lists today, not a fixed one.
+MODEL_PREFERENCE = ("gemini-carbon", "gemini-neon", "gemini-pro", "gemini-4-hydrogen",
+                    "gemini-flash", "gemini-flash-lite", "gemini-auto")
+FAST_MODEL_HINTS = ("flash", "hydrogen")  # models that spend the Flash-class quota bucket
 # Quota buckets reported by the web app: 4 = Pro-class models, 11 = Flash-class models.
 PRO_ACTION, FLASH_ACTION = 4, 11
 
@@ -106,20 +114,40 @@ def harden_home():
         )
 
 
-# Since Gemini web build 20261119, __Secure-1PSID/1PSIDTS alone redirect to the Google sign-in
-# page. The full set of Google cookies of a signed-in profile is needed, each one kept on its own
-# domain (OSID/__Secure-OSID are host-only cookies of gemini.google.com; putting them on
-# .google.com breaks image downloads with 403). See HanaokaYuzu/Gemini-API issue #381.
-FULL_COOKIES = []  # [(domain, name, value)]
+BROWSER_COOKIES = []  # (name, value, domain, path) read with --browser
 
 
-def _keep(domain, name, value):
-    if "google.com" in (domain or "") and name and value is not None:
-        FULL_COOKIES.append((domain, name, value))
+def load_cookies(browser):
+    psid = os.environ.get("GEMINI_1PSID")
+    psidts = os.environ.get("GEMINI_1PSIDTS")
+    if psid:
+        return psid, psidts
+
+    # An explicit --browser wins over the cookies file, so a stale file cannot shadow it.
+    if browser:
+        found = _browser_cookies(browser)
+        if found:
+            return found
+
+    for cookie_file in COOKIE_FILES:
+        if cookie_file.exists():
+            data = json.loads(cookie_file.read_text(encoding="utf-8-sig"))
+            if isinstance(data, list):  # exportação de extensão: [{name, value, ...}]
+                data = {c.get("name"): c.get("value") for c in data if isinstance(c, dict)}
+            psid = data.get("__Secure-1PSID")
+            if psid:
+                return psid, data.get("__Secure-1PSIDTS")
+
+    print(
+        "No credentials. Run --login, set GEMINI_1PSID/GEMINI_1PSIDTS, create "
+        f"{COOKIE_FILES[0]} or use --browser.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 
-def _load_browser_cookies(browser):
-    """Read the full Google cookie set from a local browser profile; None if not signed in."""
+def _browser_cookies(browser):
+    """Read the Google session of a local browser; None when it is not signed in there."""
     try:
         import browser_cookie3
     except ImportError:
@@ -134,54 +162,120 @@ def _load_browser_cookies(browser):
     except Exception as e:
         print(
             f"Could not read the {browser} cookies ({type(e).__name__}: {e}). "
-            "Use a cookies file or environment variables instead.",
+            "Use --login, a cookies file or environment variables instead.",
             file=sys.stderr,
         )
         sys.exit(2)
-    for c in cookies:
-        _keep(c.domain, c.name, c.value)
     jar = {c.name: c.value for c in cookies}
-    if jar.get("__Secure-1PSID"):
-        return jar["__Secure-1PSID"], jar.get("__Secure-1PSIDTS")
-    FULL_COOKIES.clear()
-    print(f"No Google session found in {browser}: log in to gemini.google.com there first.",
-          file=sys.stderr)
-    return None
+    if not jar.get("__Secure-1PSID"):
+        print(f"No Google session found in {browser}: log in to gemini.google.com there first.",
+              file=sys.stderr)
+        return None
+    BROWSER_COOKIES[:] = [(c.name, c.value, c.domain, c.path or "/") for c in cookies
+                          if c.name and c.value and "google.com" in (c.domain or "")
+                          and c.name not in ("__Secure-1PSID", "__Secure-1PSIDTS")]
+    return jar["__Secure-1PSID"], jar.get("__Secure-1PSIDTS")
 
 
-def load_cookies(browser):
-    psid = os.environ.get("GEMINI_1PSID")
-    psidts = os.environ.get("GEMINI_1PSIDTS")
-    if psid:
-        return psid, psidts
-
-    # An explicit --browser wins over a cookies file, so a stale file cannot shadow it.
-    if browser:
-        found = _load_browser_cookies(browser)
-        if found:
-            return found
-
+def extra_cookies():
+    """The other session cookies (SID, HSID, SAPISID, ...) as (name, value, domain, path).
+    With only __Secure-1PSID/1PSIDTS a fresh session can hang on the first RPC; the full jar
+    answers. Each cookie keeps its real domain: host-only ones sent everywhere break downloads."""
+    if BROWSER_COOKIES:
+        return list(BROWSER_COOKIES)
     for cookie_file in COOKIE_FILES:
         if cookie_file.exists():
             data = json.loads(cookie_file.read_text(encoding="utf-8-sig"))
-            if isinstance(data, list):  # Cookie-Editor export: [{name, value, domain, ...}]
-                for c in data:
-                    _keep(c.get("domain"), c.get("name"), c.get("value"))
-                data = {n: v for _, n, v in FULL_COOKIES}
-            psid = data.get("__Secure-1PSID")
-            if psid:
-                if len(FULL_COOKIES) < 3:
-                    print("Warning: only __Secure-1PSID/1PSIDTS found. Google now needs the full cookie "
-                          "set: use --browser firefox, or export all cookies of gemini.google.com "
-                          "(Cookie-Editor > Export > JSON).", file=sys.stderr)
-                return psid, data.get("__Secure-1PSIDTS")
+            if isinstance(data, dict):  # old flat format: no domains, so send only the pair
+                return []
+            return [(c["name"], c["value"], c.get("domain") or ".google.com", c.get("path") or "/")
+                    for c in data if isinstance(c, dict) and c.get("name") and c.get("value")
+                    and c["name"] not in ("__Secure-1PSID", "__Secure-1PSIDTS")]
+    return []
 
-    print(
-        "No credentials. Set GEMINI_1PSID/GEMINI_1PSIDTS, create "
-        f"{COOKIE_FILES[0]} or use --browser.",
-        file=sys.stderr,
-    )
-    sys.exit(2)
+
+# --------------------------------------------------------------------------- login (Chrome)
+CHROME_PROFILE = HOME_DIR / "chrome-profile"
+CDP_PORT = 9333
+CHROME_PATHS = [
+    Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
+    Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    Path("/usr/bin/google-chrome"),
+]
+
+
+def login(headless=False):
+    """Open the real Chrome (own profile, not automated, so Google allows the sign-in),
+    read the gemini cookies through the DevTools port and save them. Never prints values.
+    Returns True when a signed-in session was saved."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("playwright is not installed: pip install playwright", file=sys.stderr)
+        return False
+    exe = next((c for c in CHROME_PATHS if c.is_file()), None)
+    if exe is None:
+        print("Google Chrome not found.", file=sys.stderr)
+        return False
+    harden_home()
+    CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
+    cmd = [str(exe), f"--user-data-dir={CHROME_PROFILE}", f"--remote-debugging-port={CDP_PORT}",
+           "--no-first-run", "--no-default-browser-check"]
+    if headless:
+        cmd.append("--headless=new")
+    cmd.append("https://gemini.google.com/app")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not headless:
+        print("LOGIN sign in to your Google account in the Chrome window that opened "
+              "(waiting up to 5 minutes)...", file=sys.stderr)
+    deadline = time.time() + (45 if headless else 300)
+    saved = False
+    try:
+        with sync_playwright() as pw:
+            browser = None
+            while browser is None and time.time() < deadline:
+                try:
+                    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
+                except Exception:
+                    time.sleep(1)
+            if browser is None:
+                print("Could not reach Chrome on the DevTools port.", file=sys.stderr)
+                return False
+            ctx = browser.contexts[0]
+            seen_at = None
+            while time.time() < deadline:
+                names = {c["name"] for c in ctx.cookies(["https://gemini.google.com"])}
+                if "__Secure-1PSID" in names and "__Secure-1PSIDTS" in names:
+                    seen_at = seen_at or time.time()
+                    # let gemini finish loading so the rotated __Secure-1PSIDTS is the one saved
+                    if time.time() - seen_at >= 8:
+                        break
+                time.sleep(1)
+            if seen_at is None:
+                print("No signed-in Google session in the Chrome profile"
+                      + (" (run --login once, with a window)." if headless else "."), file=sys.stderr)
+                return False
+            jar = [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c["path"]}
+                   for c in ctx.cookies(["https://gemini.google.com"])]
+            browser.close()
+        target = COOKIE_FILES[0]
+        target.write_text(json.dumps(jar), encoding="utf-8")
+        cache = HOME_DIR / "cache"  # stale refreshed copies of the old session
+        if cache.is_dir():
+            for f in cache.iterdir():
+                if f.is_file():
+                    f.unlink()
+        print(f"LOGIN_OK cookies saved to {target}", file=sys.stderr)
+        saved = True
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+    return saved
 
 
 # --------------------------------------------------------------------------- prompt
@@ -234,7 +328,7 @@ def pick_bucket(client, model):
     buckets = _quota_buckets(client)
     if not buckets:
         return None
-    want = FLASH_ACTION if "flash" in (model or "") else PRO_ACTION
+    want = FLASH_ACTION if any(h in (model or "") for h in FAST_MODEL_HINTS) else PRO_ACTION
     for b in buckets:
         if b.get("action_id") == want:
             return b
@@ -289,28 +383,34 @@ def announce_quota(client, model, force=False):
         print(f"QUOTA {text}  (crossed the {hit}% mark)")
 
 
+# --------------------------------------------------------------------------- models
+def available_models(client):
+    """Names of the models the account lists today, in the order Google gives them."""
+    try:
+        return [m.model_name for m in (client.list_models() or []) if getattr(m, "is_available", True)]
+    except Exception:
+        return []
+
+
+def resolve_model(client, requested):
+    """Pick the model to use. An explicit --model must exist (aliases such as "neon" are accepted);
+    with no --model, take the first name of MODEL_PREFERENCE that the account has."""
+    names = available_models(client)
+    if requested:
+        if not names:  # the library could not list them: let Google validate the name
+            return requested
+        try:
+            return client._resolve_model_by_name(requested).model_name
+        except Exception:
+            print(f"Unknown model '{requested}'. This account has: {', '.join(names)}", file=sys.stderr)
+            sys.exit(1)
+    for name in MODEL_PREFERENCE:
+        if name in names:
+            return name
+    return names[0] if names else MODEL_PREFERENCE[0]
+
+
 # --------------------------------------------------------------------------- run
-def _patch_gemini_webapi(GeminiClient, gex):
-    """Workarounds for gemini-webapi 2.1.1 against Gemini web build 20261119 (issue #381)."""
-    if getattr(GeminiClient, "_nb_patched", False):
-        return
-    from gemini_webapi.constants import GRPC
-    from gemini_webapi.types import RPCData
-    orig = GeminiClient._batch_execute
-
-    async def _batch_execute(self, payloads, *a, **kw):
-        # The sign-in page also carries an SNlM0e token, so init "succeeds" on it: treat as auth failure.
-        if "identityfrontend" in (getattr(self, "build_label", "") or ""):
-            raise gex.AuthError("Redirected to the Google sign-in page: cookies are incomplete or expired.")
-        # GET_USER_STATUS now expects payload [1]; [] returns HTTP 400.
-        payloads = [RPCData(rpcid=p.rpcid, payload="[1]", identifier=p.identifier)
-                    if p.rpcid == GRPC.GET_USER_STATUS and p.payload == "[]" else p for p in payloads]
-        return await orig(self, payloads, *a, **kw)
-
-    GeminiClient._batch_execute = _batch_execute
-    GeminiClient._nb_patched = True
-
-
 async def run(args):
     try:
         from gemini_webapi import GeminiClient, set_log_level
@@ -321,30 +421,46 @@ async def run(args):
     set_log_level("CRITICAL")  # keep the output short; we print our own quota lines
 
     harden_home()
-    psid, psidts = load_cookies(args.browser)
-    _patch_gemini_webapi(GeminiClient, gex)
-    client = GeminiClient(psid, psidts)
-    if FULL_COOKIES:
-        from curl_cffi.requests import Cookies
-        jar = Cookies()
-        for domain, name, value in FULL_COOKIES:
-            jar.set(name, value, domain=domain, path="/", secure=True)
-        client._cookies = jar
-    try:
-        # init() can deadlock forever on a non-200 init RPC (issue #381): always bound it.
-        await asyncio.wait_for(client.init(timeout=90, auto_refresh=True), 60)
-    except asyncio.TimeoutError:
-        print("Authentication failed: Gemini init did not answer in 60s (usually incomplete or "
-              "expired cookies; see 'Authentication' in SKILL.md).", file=sys.stderr)
-        sys.exit(2)
-    except Exception as e:  # AuthError and friends
-        print(f"Authentication failed ({type(e).__name__}): {e}", file=sys.stderr)
+    from gemini_webapi.constants import AccountStatus
+
+    client = None
+    for attempt in range(2):
+        psid, psidts = load_cookies(args.browser)
+        client = GeminiClient(psid, psidts)
+        if not os.environ.get("GEMINI_1PSID"):
+            for name, value, domain, path in extra_cookies():
+                client._cookies.set(name, value, domain=domain, path=path)
+        try:
+            # init() can wait forever on a broken session, so always bound it.
+            await asyncio.wait_for(client.init(timeout=90, auto_refresh=True), 120)
+        except Exception as e:  # AuthError and friends
+            if attempt == 0 and CHROME_PROFILE.is_dir():
+                print("Session rejected; refreshing cookies from the Chrome profile...", file=sys.stderr)
+                if await asyncio.to_thread(login, True):
+                    continue
+            print(f"Authentication failed ({type(e).__name__}): {e}", file=sys.stderr)
+            sys.exit(2)
+        if client.account_status != AccountStatus.UNAUTHENTICATED:
+            break
+        # Expired cookies do not raise: Google just serves a guest session (only gemini-auto).
+        await client.close()
+        if attempt == 0 and CHROME_PROFILE.is_dir():
+            print("Session expired (guest); refreshing cookies from the Chrome profile...", file=sys.stderr)
+            if await asyncio.to_thread(login, True):
+                continue
+        print("Authentication failed: the Google session expired (Gemini sees a guest). "
+              "Run: python -I nanobanana.py --login", file=sys.stderr)
         sys.exit(2)
 
-    model = args.model or DEFAULT_MODEL
+    model = resolve_model(client, args.model)
     if args.quota:
+        names = available_models(client)
+        if names:
+            print(f"MODELS {', '.join(names)}")
         announce_quota(client, model, force=True)
         return
+    # Video retries walk through the other real models of the account (never gemini-auto).
+    rotation = [model] + [n for n in available_models(client) if n not in (model, "gemini-auto")]
 
     prompt = build_prompt(args)
     kwargs = {"model": model}
@@ -358,8 +474,8 @@ async def run(args):
     for attempt in range(attempts):
         if attempt:  # video retry: Google often answers "at full capacity" or a generic error
             print(f"RETRY {attempt}/{attempts - 1} (no video returned)", file=sys.stderr)
-            if not args.model:  # alternate to the model that worked in testing
-                kwargs["model"] = model = FALLBACK_VIDEO_MODEL if model == DEFAULT_MODEL else DEFAULT_MODEL
+            if not args.model:  # try the next model the account has
+                kwargs["model"] = model = rotation[attempt % len(rotation)]
             await asyncio.sleep(10)
         try:
             response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), args.timeout)
@@ -428,15 +544,23 @@ def main():
     p.add_argument("--aspect", help="Aspect ratio, e.g. 1:1, 16:9, 9:16, 4:5")
     p.add_argument("--ref", action="append", help="Reference/edit image (repeatable)")
     p.add_argument("-n", type=int, default=1, help="How many images to save (default 1)")
-    p.add_argument("--model", help=f"gemini-carbon (default), gemini-pro, gemini-flash, gemini-flash-lite")
+    p.add_argument("--model", help="Model name or alias, e.g. gemini-neon or gemini-4-hydrogen "
+                                   "(default: the best one the account lists; see --quota)")
     p.add_argument("--browser", help="chrome | edge | firefox | brave (read cookies from the browser)")
     p.add_argument("--timeout", type=int, default=None,
                    help="Seconds to wait (default 300 for images, 600 for video)")
-    p.add_argument("--quota", action="store_true", help="Print the remaining credits and exit")
+    p.add_argument("--quota", action="store_true",
+                   help="Print the available models and the remaining credits, then exit")
+    p.add_argument("--login", action="store_true",
+                   help="Open Chrome (own profile) to sign in to Google and save the cookies")
+    p.add_argument("--headless", action="store_true",
+                   help="With --login: refresh the cookies from the profile without a window")
     p.add_argument("--verbose", action="store_true", help="Print the elapsed time")
     args = p.parse_args()
     if args.timeout is None:
         args.timeout = 600 if args.video else 300
+    if args.login:
+        sys.exit(0 if login(args.headless) else 2)
     if not args.quota and not args.out:
         p.error("-o/--out is required unless --quota is used")
     asyncio.run(run(args))
